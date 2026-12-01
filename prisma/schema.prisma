@@ -6,228 +6,269 @@ datasource db {
   provider = "postgresql"
 }
 
+// =============================================================================
+// ПОЛЬЗОВАТЕЛИ И ВСЁ, ЧТО К НИМ ПРИВЯЗАНО
+// =============================================================================
+
+/// Аккаунт на сайте. Создаётся через /api/auth/register.
+/// Роль USER нельзя выдать себе — только админ меняет на MANAGER/ADMIN.
+/// Удаление из админки идёт руками (заказы/брони не каскадятся сами).
 model User {
-  id           String    @id @default(cuid())
-  email        String    @unique
-  phone        String    @unique
-  name         String?
-  birthDate    DateTime?
-  passwordHash String
-  phoneVerified   Boolean   @default(false)
-  phoneVerifiedAt DateTime?
-  role         Role      @default(USER)
-  isBlocked    Boolean   @default(false)
-  blockedUntil DateTime?
-  blockReason  String?
-  blockedAt    DateTime?
-  blockedBy    String?
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
-  
-  orders       Order[]
-  managedOrders Order[]  @relation("ManagerOrders")
-  statusLogs   OrderStatusLog[] @relation("UserStatusLogs")
-  favorites    Favorite[]
-  savedCarts   SavedCart[]
-  bookings     Booking[]  
-  blogComments BlogComment[]
-  reviews      Review[]
-  userDiscounts UserDiscount[]
-  discountUsages DiscountUsage[]
-  addresses    AddressHistory[]
+  id              String    @id @default(cuid()) // внутренний id, в URL не светится
+  email           String    @unique // логин по почте, должен быть уникален
+  phone           String    @unique // логин по телефону, уникален
+  name            String? // как зовут, можно не заполнять
+  birthDate       DateTime? // для скидки на день рождения
+  passwordHash    String // bcrypt-хеш, сам пароль в БД не хранится
+  phoneVerified   Boolean   @default(false) // телефон подтверждён (сейчас UI выключен)
+  phoneVerifiedAt DateTime? // когда подтвердили
+  role            Role      @default(USER) // USER | MANAGER | ADMIN
+  isBlocked       Boolean   @default(false) // забанен — middleware кидает на /blocked
+  blockedUntil    DateTime? // конец временного бана; null = бессрочно
+  blockReason     String? // текст причины, показывается человеку
+  blockedAt       DateTime? // когда забанили
+  blockedBy       String? // id админа, который забанил (не FK, просто строка)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  // связи Prisma (колонок в таблице User нет):
+  orders         Order[] // заказы этого человека
+  managedOrders  Order[]            @relation("ManagerOrders") // заказы, которые ему назначили как менеджеру
+  statusLogs     OrderStatusLog[]   @relation("UserStatusLogs") // кто менял статусы заказов
+  favorites      Favorite[] // избранные блюда
+  savedCarts     SavedCart[] // сохранённые сеты
+  bookings       Booking[] // брони столов
+  blogComments   BlogComment[]
+  reviews        Review[]
+  userDiscounts  UserDiscount[] // персональные купоны (FIRST10 и выданные админом)
+  discountUsages DiscountUsage[] // факты применения скидки в заказе
+  addresses      AddressHistory[] // адреса доставки
   recipeComments RecipeComment[]
-  helpRequests   HelpRequest[]
+  helpRequests   HelpRequest[] // заявки «накорми»
   helpHistories  HelpHistory[]
 }
 
+/// Строка избранного: пользователь + блюдо. Удаляется вместе с юзером или блюдом.
 model Favorite {
   id        String   @id @default(cuid())
-  userId    String
+  userId    String // чей список
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  dishId    Int
+  dishId    Int // какое блюдо
   dish      Dish     @relation(fields: [dishId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
 
-  @@unique([userId, dishId])
+  @@unique([userId, dishId]) // одно блюдо один раз в избранном
 }
 
+/// Сохранённый «сет» из профиля. Корзина сайта живёт в localStorage, это — снимок в БД.
 model SavedCart {
   id        String   @id @default(cuid())
   userId    String
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  name      String
-  items     Json
-  total     Float
+  name      String // название, которое человек сам написал
+  items     Json // массив { id, name, price, quantity, ... } на момент сохранения
+  total     Float // сумма на момент сохранения, дальше не пересчитывается
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
 
+/// Адрес, которым уже пользовались на чекауте. Подставляется в AddressSelector.
 model AddressHistory {
   id        String   @id @default(cuid())
   userId    String
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  address   String
-  usedAt    DateTime @default(now())
-  orderId   Int?
+  address   String // текст адреса одной строкой
+  usedAt    DateTime @default(now()) // когда последний раз выбрали
+  orderId   Int? // необязательная привязка к заказу, FK нет
 }
 
+// =============================================================================
+// БРОНЬ СТОЛОВ / КАБИНОК
+// =============================================================================
+
+/// Кабинка (стол) в зале. Карточки на /booking, редактирует админ /admin/tables.
 model Table {
-  id          Int      @id @default(autoincrement())
-  number      Int      @unique
-  seats       Int
-  isActive    Boolean  @default(true)
-  name        String?  // Название кабинки (например "Уютная", "Семейная")
-  description String?  // Описание кабинки
-  imageUrl    String?  // Фото кабинки
-  images      Json?    // Массив фото для галереи
-  purpose     String?  // Назначение (День рождения, Романтический ужин, Деловая встреча)
+  id          Int       @id @default(autoincrement())
+  number      Int       @unique // номер стола, уникален
+  seats       Int // сколько человек влезает
+  isActive    Boolean   @default(true) // false = не показываем в брони
+  name        String? // название кабинки, например «Уютная»
+  description String? // текст под карточкой
+  imageUrl    String? // главное фото
+  images      Json? // массив URL для галереи
+  purpose     String? // для чего: день рождения, романтика и т.д.
   bookings    Booking[]
 }
 
+/// Бронь стола. Создаётся с /booking или вместе с заказом самовывоза на чекауте.
+/// userId без onDelete Cascade: сначала надо удалить/отвязать брони, потом юзера.
 model Booking {
-  id          String   @id @default(cuid())
-  tableId     Int
-  table       Table    @relation(fields: [tableId], references: [id])
-  userId      String?
-  user        User?    @relation(fields: [userId], references: [id])
-  customerName String
+  id            String         @id @default(cuid())
+  tableId       Int
+  table         Table          @relation(fields: [tableId], references: [id])
+  userId        String? // кто забронировал; может быть пусто
+  user          User?          @relation(fields: [userId], references: [id])
+  customerName  String // имя в заявке (с формы, не обязательно = User.name)
   customerPhone String
   customerEmail String?
-  date        DateTime
-  time        String
-  endTime     String?  // Время окончания брони
-  guests      Int
-  comment     String?
-  status      BookingStatus @default(PENDING)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  confirmedBy String?
-  noShowTime  DateTime?  // Время, после которого бронь считается неявкой
-  paymentData Json?      // Данные об оплате
-  paidAmount  Float?     // Сумма оплаты
+  date          DateTime // календарный день брони (без времени, локальная полночь)
+  time          String // начало «HH:MM»
+  endTime       String? // конец «HH:MM»; если пусто — сервер ставит +2 часа
+  guests        Int // число гостей
+  comment       String?
+  status        BookingStatus  @default(PENDING)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  confirmedBy   String? // кто из персонала подтвердил (строка, не FK)
+  noShowTime    DateTime? // после этого времени можно считать неявкой
+  paymentData   Json? // запас под данные оплаты брони
+  paidAmount    Float? // сколько просили перевести (на сайте 1000 ₽)
 }
 
+/// Статус брони. Меняет менеджер на /manager/bookings (гость может отменить).
 enum BookingStatus {
-  PENDING
-  CONFIRMED
-  CANCELLED
-  COMPLETED
-  NO_SHOW
+  PENDING // заявка пришла, ждём
+  CONFIRMED // стол держим
+  CANCELLED // отменили
+  COMPLETED // отсидели, закрыли
+  NO_SHOW // не пришли
 }
 
+// =============================================================================
+// НАСТРОЙКИ САЙТА (одна строка в таблице)
+// =============================================================================
+
+/// Глобальные настройки ресторана. Редактирует /admin/settings.
+/// Часть телефонов в шапке всё равно захардкожена во фронте — эта таблица их не перебивает.
 model Settings {
   id              Int      @id @default(autoincrement())
-  workDays        Json     @default("{\"monday\":{\"open\":\"11:00\",\"close\":\"23:00\"},\"tuesday\":{\"open\":\"11:00\",\"close\":\"23:00\"},\"wednesday\":{\"open\":\"11:00\",\"close\":\"23:00\"},\"thursday\":{\"open\":\"11:00\",\"close\":\"23:00\"},\"friday\":{\"open\":\"11:00\",\"close\":\"01:00\"},\"saturday\":{\"open\":\"11:00\",\"close\":\"01:00\"},\"sunday\":{\"open\":\"11:00\",\"close\":\"23:00\"}}")
-  specialDays     Json     @default("[]")
-  isSpecialDay    Boolean  @default(false)
-  specialMessage  String?  
-  phone           String   @default("+7 (988) 293-89-07")
+  workDays        Json     @default("{\"monday\":{\"open\":\"11:00\",\"close\":\"23:00\"},\"tuesday\":{\"open\":\"11:00\",\"close\":\"23:00\"},\"wednesday\":{\"open\":\"11:00\",\"close\":\"23:00\"},\"thursday\":{\"open\":\"11:00\",\"close\":\"23:00\"},\"friday\":{\"open\":\"11:00\",\"close\":\"01:00\"},\"saturday\":{\"open\":\"11:00\",\"close\":\"01:00\"},\"sunday\":{\"open\":\"11:00\",\"close\":\"23:00\"}}") // часы по дням недели
+  specialDays     Json     @default("[]") // особые даты: выходной, другие часы
+  isSpecialDay    Boolean  @default(false) // включён режим «особый день»
+  specialMessage  String? // текст на сайте в этот день
+  phone           String   @default("+7 (988) 293-89-07") // основной, футер читает
   email           String   @default("info@cherentano.ru")
   address         String   @default("Республика Дагестан, Махачкала, улица Агасиева, 5А")
-  instagram       String?  
-  telegram        String?  
-  whatsapp        String?  
-  deliveryMinSum  Int      @default(1000)
-  deliveryPrice   Int      @default(150)
+  instagram       String?
+  telegram        String?
+  whatsapp        String? // в типе футера есть, в вёрстку сейчас не выводится
+  deliveryMinSum  Int      @default(1000) // мин. сумма доставки (проверка на чекауте/сервере — смотри код заказа)
+  deliveryPrice   Int      @default(150) // цена доставки в настройках; в POST /api/orders сейчас в total не прибавляется
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 }
 
+// =============================================================================
+// ЗАКАЗЫ
+// =============================================================================
+
+/// Заказ с сайта. Создаёт POST /api/orders. Цену сервер считает из таблицы Dish, не из JSON клиента.
+/// status — кухня/доставка (меняет менеджер). paymentStatus — деньги (меняет только вебхук).
 model Order {
-  id              Int         @id @default(autoincrement())
-  userId          String?
-  user            User?       @relation(fields: [userId], references: [id])
-  customerName    String
+  id              Int             @id @default(autoincrement()) // номер заказа, его видит гость (#123)
+  userId          String? // кто заказал; без Cascade — админский DELETE чистит руками
+  user            User?           @relation(fields: [userId], references: [id])
+  customerName    String // имя с формы чекаута
   customerPhone   String
-  orderType       OrderType   @default(DELIVERY)
-  deliveryAddress String?
+  orderType       OrderType       @default(DELIVERY) // доставка или самовывоз
+  deliveryAddress String? // только для DELIVERY
   comment         String?
-  total           Float
-  paymentMethod   PaymentMethod @default(CASH)
-  status          OrderStatus   @default(NEW)
-  isCharity       Boolean       @default(false)
-  paymentStatus  PaymentStatus @default(PENDING)  // PENDING, PAID, CONFIRMED, EXPIRED
-  paymentData    Json?        // Храним данные оплаты
-  expiresAt      DateTime?    // Когда заказ истекает (через 30 мин)
-  isReminded     Boolean      @default(false) // Был ли баннер показан
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
+  total           Float // итог после скидки (+ 500 ₽ если isCharity)
+  paymentMethod   PaymentMethod   @default(CASH) // на чекауте уходит ONLINE → на сервере чаще CARD
+  status          OrderStatus     @default(NEW) // воронка кухни, не путать с оплатой
+  isCharity       Boolean         @default(false) // заказ «накорми нуждающегося»
+  paymentStatus   PaymentStatus   @default(PENDING) // PENDING до вебхука; клиент PAID поставить не может
+  paymentData     Json? // сырые данные платёжки, если появятся
+  expiresAt       DateTime? // задумка «не оплатил за 30 мин»; выставляется при создании
+  isReminded      Boolean         @default(false) // баннер «оплатите заказ» (OrderReminder выключен)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
 
-  discountId      Int?
-  discount        Discount?    @relation(fields: [discountId], references: [id])
-  discountAmount  Float?       // Фактическая сумма скидки
-  
-  items           OrderItem[]
-  statusLogs      OrderStatusLog[]
-  assignedTo      String?
-  assignedManager User?          @relation("ManagerOrders", fields: [assignedTo], references: [id])
-  discountUsages  DiscountUsage[]
-  helpRequests    HelpRequest[]
+  discountId     Int? // какая скидка применена
+  discount       Discount?       @relation(fields: [discountId], references: [id])
+  discountAmount Float? // сколько рублей реально сняли
+
+  items          OrderItem[]
+  statusLogs     OrderStatusLog[]
+  assignedTo     String? // id менеджера, который взял заказ
+  assignedManager User?           @relation("ManagerOrders", fields: [assignedTo], references: [id])
+  discountUsages DiscountUsage[]
+  helpRequests   HelpRequest[] // charity-заявка, привязанная к этому заказу
 }
 
+/// Позиция заказа. dishName и price копируются на момент заказа — если блюдо потом переименуют, в истории останется как было.
 model OrderItem {
-  id        Int    @id @default(autoincrement())
-  orderId   Int
-  order     Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  dishId    Int
-  dishName  String
-  quantity  Int
-  price     Float
+  id       Int    @id @default(autoincrement())
+  orderId  Int
+  order    Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  dishId   Int // id блюда на момент заказа, FK на Dish нет
+  dishName String // снимок названия
+  quantity Int
+  price    Float // цена за штуку из БД на момент заказа
 }
 
+/// История смены статуса заказа. Пишется при создании (NEW) и при каждом PATCH менеджера / вебхуке.
 model OrderStatusLog {
   id        Int         @id @default(autoincrement())
   orderId   Int
   order     Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  status    OrderStatus
-  changedBy String?
+  status    OrderStatus // какой статус поставили
+  changedBy String? // id пользователя; у вебхука пусто
   user      User?       @relation("UserStatusLogs", fields: [changedBy], references: [id])
-  comment   String?
+  comment   String? // причина отмены и т.п.
   createdAt DateTime    @default(now())
 }
 
+// =============================================================================
+// МЕНЮ
+// =============================================================================
+
+/// Категория блюд (Супы, Пицца…). slug в URL: /menu?category=...
 model Category {
   id        Int      @id @default(autoincrement())
-  name      String   @unique
-  slug      String   @unique
-  sortOrder Int      @default(0)
+  name      String   @unique // «Супы»
+  slug      String   @unique // «supy» для URL
+  sortOrder Int      @default(0) // меньше = выше в списке
   dishes    Dish[]
 }
 
+/// Блюдо меню. Цена отсюда уходит в расчёт заказа. Картинка — URL из медиатеки /uploads/media/...
 model Dish {
-  id          Int       @id @default(autoincrement())
+  id          Int      @id @default(autoincrement())
   categoryId  Int?
   category    Category? @relation(fields: [categoryId], references: [id])
   name        String
-  slug        String    @unique
+  slug        String   @unique // страница /menu/[slug]
   description String?
-  price       Float
+  price       Float // рубли, сервер заказа берёт только это, не цену из корзины
   imageUrl    String?
-  weight      Int?
-  isAvailable Boolean   @default(true)
-  menuType    MenuType  @default(BOTH)
-  sortOrder   Int       @default(0)
-  createdAt   DateTime  @default(now())
-  
-  favorites   Favorite[]
-  dishOfDay   DishOfDay[]  // Одно блюдо может быть в нескольких днях
-  weeklyMenu  WeeklyMenu[]
+  weight      Int? // граммы, только подпись на карточке, в сумму не входит
+  isAvailable Boolean  @default(true) // false = не в меню, в корзине может остаться до чекаута
+  menuType    MenuType @default(BOTH) // можно ли в доставку / только в зале
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  favorites  Favorite[]
+  dishOfDay  DishOfDay[] // может быть «блюдом дня» в разные даты
+  weeklyMenu WeeklyMenu[]
 }
 
+/// Блюдо дня на конкретную дату. Блок на странице меню.
 model DishOfDay {
   id        Int      @id @default(autoincrement())
   dishId    Int
   dish      Dish     @relation(fields: [dishId], references: [id])
-  date      DateTime  // Дата, на которую назначено блюдо дня
+  date      DateTime // на какой день повесили
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
-  
-  @@unique([date, dishId])  // Уникальная пара дата+блюдо
+
+  @@unique([date, dishId]) // одно блюдо один раз в этот день
 }
 
+/// Позиция «меню на неделю»: блюдо привязано к дате. Админка /admin/weekly-menu.
 model WeeklyMenu {
   id        Int      @id @default(autoincrement())
-  date      DateTime
+  date      DateTime // день, в который блюдо в недельном меню
   dishId    Int
   dish      Dish     @relation(fields: [dishId], references: [id])
   createdAt DateTime @default(now())
@@ -236,131 +277,166 @@ model WeeklyMenu {
   @@unique([date, dishId])
 }
 
+/// Интервал загруженности кухни/зала на дату. Виджет LoadIndicator на /menu.
+model LoadInterval {
+  id        Int      @id @default(autoincrement())
+  date      DateTime // день
+  startTime String // «HH:MM»
+  endTime   String // «HH:MM»
+  loadLevel Int // 1 — тихо, 10 — под завязку
+  comment   String? // почему такая загрузка
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([date, startTime, endTime])
+}
+
+// =============================================================================
+// БЛОГ
+// =============================================================================
+
+/// Статья блога. content — HTML-строка из админки, не markdown.
 model BlogPost {
-  id          String      @id @default(cuid())
+  id          String       @id @default(cuid())
   title       String
-  slug        String      @unique
-  excerpt     String?     
-  content     String      // HTML текст
+  slug        String       @unique // /blog/[slug]
+  excerpt     String? // короткое описание в карточке
+  content     String // HTML
   imageUrl    String?
   categoryId  String
   category    BlogCategory @relation(fields: [categoryId], references: [id])
-  author      String      @default("Ресторан Челентано")
-  views       Int         @default(0)
-  likes       Int         @default(0)
-  isPublished Boolean     @default(false)
+  author      String       @default("Ресторан Челентано")
+  views       Int          @default(0)
+  likes       Int          @default(0)
+  isPublished Boolean      @default(false) // черновик не попадает в sitemap и на сайт
   publishedAt DateTime?
-  createdAt   DateTime    @default(now())
-  updatedAt   DateTime    @updatedAt
-  
-  comments    BlogComment[]
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  comments BlogComment[]
 }
 
+/// Рубрика блога (не путать с Category блюд).
 model BlogCategory {
-  id        String     @id @default(cuid())
-  name      String     @unique
-  slug      String     @unique
+  id          String     @id @default(cuid())
+  name        String     @unique
+  slug        String     @unique
   description String?
-  posts     BlogPost[]
+  posts       BlogPost[]
 }
 
+/// Комментарий к посту. Не показывается, пока isApproved = false (модерация в админке).
+/// Удаление юзера обнуляет userId, сам комментарий остаётся.
 model BlogComment {
-  id          String   @id @default(cuid())
+  id          String        @id @default(cuid())
   postId      String
-  post        BlogPost @relation(fields: [postId], references: [id], onDelete: Cascade)
-  parentId    String?
-  parent      BlogComment? @relation("CommentReplies", fields: [parentId], references: [id])
+  post        BlogPost      @relation(fields: [postId], references: [id], onDelete: Cascade)
+  parentId    String? // если это ответ на другой комментарий
+  parent      BlogComment?  @relation("CommentReplies", fields: [parentId], references: [id])
   replies     BlogComment[] @relation("CommentReplies")
   userId      String?
-  user        User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  user        User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
   authorName  String
   authorEmail String?
   content     String
-  isApproved  Boolean  @default(false)
-  createdAt   DateTime @default(now())
+  isApproved  Boolean       @default(false)
+  createdAt   DateTime      @default(now())
 }
 
+// =============================================================================
+// ОТЗЫВЫ И БАННЕРЫ
+// =============================================================================
+
+/// Отзыв на /reviews. Без апрува на сайте не виден. Ответ пишет админ в это же поле reply.
 model Review {
-  id         Int      @id @default(autoincrement())
-  userId     String?
-  user       User?    @relation(fields: [userId], references: [id])
+  id         Int       @id @default(autoincrement())
+  userId     String? // без Cascade — при удалении юзера админка удаляет отзывы руками
+  user       User?     @relation(fields: [userId], references: [id])
   authorName String
   text       String
-  rating     Int
-  isApproved Boolean  @default(false)
-  reply      String?  // 👈 ответ администратора/менеджера
-  replyDate  DateTime? // 👈 дата ответа
-  createdAt  DateTime @default(now())
+  rating     Int // обычно 1–5, проверка на уровне API
+  isApproved Boolean   @default(false)
+  reply      String? // ответ ресторана
+  replyDate  DateTime?
+  createdAt  DateTime  @default(now())
 }
 
+/// Промо-баннер на главной и в меню. Крутит /api/banners, если isActive и дата в диапазоне.
 model Banner {
-  id          Int      @id @default(autoincrement())
+  id          Int        @id @default(autoincrement())
   title       String
   subtitle    String?
   description String?
   imageUrl    String
-  link        String?
-  linkText    String?
-  type        BannerType @default(PROMOTION)  // 👈 Добавляем поле
-  isActive    Boolean  @default(true)
-  sortOrder   Int      @default(0)
-  startDate   DateTime?
-  endDate     DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  link        String? // куда ведёт кнопка
+  linkText    String? // текст кнопки
+  type        BannerType @default(PROMOTION)
+  isActive    Boolean    @default(true)
+  sortOrder   Int        @default(0)
+  startDate   DateTime? // пусто = без начала
+  endDate     DateTime? // пусто = без конца
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
 }
 
 enum BannerType {
-  PROMOTION   // Акция
-  EVENT       // Событие
-  RECOMMEND   // Рекомендация
-  HOT         // Горячее предложение
-  NEW         // Новинка
-  SPECIAL     // Спецпредложение
+  PROMOTION // акция
+  EVENT // событие
+  RECOMMEND // рекомендация
+  HOT // горячее предложение
+  NEW // новинка
+  SPECIAL // спецпредложение
 }
 
+// =============================================================================
+// СКИДКИ
+// =============================================================================
+
+/// Купон/акция. FIRST10 при регистрации создаётся отдельной строкой на каждого юзера (isIndividual).
 model Discount {
-  id              Int            @id @default(autoincrement())
-  code            String         @unique
-  name            String
-  description     String?
-  type            DiscountType   @default(PERCENT)
-  value           Float
-  minOrderAmount  Float?
-  maxDiscount     Float?
-  usageLimit      Int?
-  usedCount       Int            @default(0)
-  isActive        Boolean        @default(true)
-  isFirstOrder    Boolean        @default(false)
-  isBirthday      Boolean        @default(false)
-  isIndividual    Boolean        @default(false)
-  startDate       DateTime?
-  endDate         DateTime?
-  appliesTo       DiscountApplies @default(ALL)
-  appliesToIds    Int[]           @default([])  // без ?
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
-  
-  usages          DiscountUsage[]
-  userDiscounts   UserDiscount[]
-  orders          Order[]
+  id             Int             @id @default(autoincrement())
+  code           String          @unique // то, что вводят в корзине, например FIRST10_abc12345
+  name           String // «10% на первый заказ»
+  description    String?
+  type           DiscountType    @default(PERCENT) // проценты или фикс в рублях
+  value          Float // 10 = 10% или 10 ₽, смотря type
+  minOrderAmount Float? // мин. сумма корзины
+  maxDiscount    Float? // потолок скидки в рублях (для процента)
+  usageLimit     Int? // сколько раз купон можно применить всего
+  usedCount      Int             @default(0) // сколько уже применили; ++ при создании заказа
+  isActive       Boolean         @default(true)
+  isFirstOrder   Boolean         @default(false)
+  isBirthday     Boolean         @default(false)
+  isIndividual   Boolean         @default(false) // только через UserDiscount, не общий промокод
+  startDate      DateTime?
+  endDate        DateTime?
+  appliesTo      DiscountApplies @default(ALL) // на всё / категорию / блюдо
+  appliesToIds   Int[]           @default([]) // id категорий или блюд, если appliesTo не ALL
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  usages        DiscountUsage[]
+  userDiscounts UserDiscount[]
+  orders        Order[]
 }
 
-// 👇 Новая модель: скидки, выданные конкретным пользователям
+/// Скидка, выданная конкретному человеку (FIRST10, подарок админа). Без строки здесь индивидуальный код не сработает.
 model UserDiscount {
-  id          Int      @id @default(autoincrement())
-  userId      String
-  user        User     @relation(fields: [userId], references: [id])
-  discountId  Int
-  discount    Discount @relation(fields: [discountId], references: [id])
-  used        Boolean  @default(false)
-  usedAt      DateTime?
-  expiresAt   DateTime?
-  createdAt   DateTime @default(now())
-  
+  id         Int       @id @default(autoincrement())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id])
+  discountId Int
+  discount   Discount  @relation(fields: [discountId], references: [id])
+  used       Boolean   @default(false) // true после первого успешного заказа с этой скидкой
+  usedAt     DateTime?
+  expiresAt  DateTime? // срок жизни выдачи (у FIRST10 — 7 дней)
+  createdAt  DateTime  @default(now())
+
   @@unique([userId, discountId])
 }
 
+/// Факт: этот юзер применил эту скидку в этом заказе. Нужна, чтобы не крутить usedCount руками.
 model DiscountUsage {
   id            Int      @id @default(autoincrement())
   discountId    Int
@@ -369,200 +445,202 @@ model DiscountUsage {
   user          User     @relation(fields: [userId], references: [id])
   orderId       Int
   order         Order    @relation(fields: [orderId], references: [id])
-  discountValue Float
+  discountValue Float // сколько рублей сняли в том заказе
   createdAt     DateTime @default(now())
 }
 
+// =============================================================================
+// РЕЦЕПТЫ
+// =============================================================================
+
+/// Рецепт на /recipes/[slug]. Похож на блог, но свои категории и поля кухни.
+/// Публичный /recipes в middleware сейчас требует логин.
 model Recipe {
-  id          String      @id @default(cuid())
-  title       String
-  slug        String      @unique
-  excerpt     String?     
-  content     String      // HTML текст
-  imageUrl    String?
-  categoryId  String
-  category    RecipeCategory @relation(fields: [categoryId], references: [id])
-  author      String      @default("Ресторан Челентано")
-  cookingTime Int?        // Время приготовления в минутах
-  servings    Int?        // Количество порций
-  difficulty  Difficulty? @default(MEDIUM)
-  views       Int         @default(0)
-  likes       Int         @default(0)
-  isPublished Boolean     @default(false)
-  publishedAt DateTime?
-  createdAt   DateTime    @default(now())
-  updatedAt   DateTime    @updatedAt
-  
-  comments    RecipeComment[]
+  id           String         @id @default(cuid())
+  title        String
+  slug         String         @unique
+  excerpt      String?
+  content      String // HTML
+  imageUrl     String?
+  categoryId   String
+  category     RecipeCategory @relation(fields: [categoryId], references: [id])
+  author       String         @default("Ресторан Челентано")
+  cookingTime  Int? // минуты
+  servings     Int? // порции
+  difficulty   Difficulty?    @default(MEDIUM)
+  views        Int            @default(0)
+  likes        Int            @default(0)
+  isPublished  Boolean        @default(false)
+  publishedAt  DateTime?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  comments RecipeComment[]
 }
 
 model RecipeCategory {
-  id        String   @id @default(cuid())
-  name      String   @unique
-  slug      String   @unique
+  id          String   @id @default(cuid())
+  name        String   @unique
+  slug        String   @unique
   description String?
-  recipes   Recipe[]
+  recipes     Recipe[]
 }
 
+/// Комментарий к рецепту. Модерация как у блога. Юзер удалился — userId станет null.
 model RecipeComment {
-  id          String   @id @default(cuid())
+  id          String          @id @default(cuid())
   recipeId    String
-  recipe      Recipe   @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  recipe      Recipe          @relation(fields: [recipeId], references: [id], onDelete: Cascade)
   parentId    String?
-  parent      RecipeComment? @relation("RecipeCommentReplies", fields: [parentId], references: [id])
+  parent      RecipeComment?  @relation("RecipeCommentReplies", fields: [parentId], references: [id])
   replies     RecipeComment[] @relation("RecipeCommentReplies")
   userId      String?
-  user        User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  user        User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
   authorName  String
   authorEmail String?
   content     String
-  isApproved  Boolean  @default(false)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  isApproved  Boolean         @default(false)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
 }
 
-model LoadInterval {
-  id        Int      @id @default(autoincrement())
-  date      DateTime // Дата, на которую установлен интервал
-  startTime String   // Время начала (HH:MM)
-  endTime   String   // Время окончания (HH:MM)
-  loadLevel Int      // Уровень загруженности: 1-10 (1 - очень мало, 10 - максимально)
-  comment   String?  // Комментарий (почему такая загрузка)
-  isActive  Boolean  @default(true)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+// =============================================================================
+// БЛАГОТВОРИТЕЛЬНОСТЬ «НАКОРМИ»
+// =============================================================================
 
-  @@unique([date, startTime, endTime])
-}
-
-// Нуждающийся человек
+/// Человек, которому собирают еду. Карточки на /charity, заводит админ.
 model Beneficiary {
-  id          String   @id @default(cuid())
+  id          String        @id @default(cuid())
   name        String
-  description String
-  address     String
+  description String // история / ситуация
+  address     String // куда везти заказ
   phone       String?
-  needs       String
-  urgency     String   @default("Нормальный")
+  needs       String // что нужно
+  urgency     String        @default("Нормальный")
   imageUrl    String?
-  isActive    Boolean  @default(true)
-  isCompleted Boolean  @default(false)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  
+  isActive    Boolean       @default(true) // виден на сайте
+  isCompleted Boolean       @default(false) // помощь закрыта (логика: несколько completed-заявок)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
   helpRequests HelpRequest[]
   helpHistory  HelpHistory[]
 }
 
-// Заявка на помощь
+/// Заявка гостя «хочу накормить этого человека». Создаётся на /charity/[id], потом привязывается к Order на чекауте.
+/// userId без Cascade: мешает удалить юзера из админки, пока заявка жива.
 model HelpRequest {
-  id          String   @id @default(cuid())
+  id            String       @id @default(cuid())
   beneficiaryId String
-  beneficiary  Beneficiary @relation(fields: [beneficiaryId], references: [id], onDelete: Cascade)
-  userId      String?
-  user        User?    @relation(fields: [userId], references: [id])
-  orderId     Int?
-  order       Order?   @relation(fields: [orderId], references: [id])
-  mealTime    String   @default("LUNCH")  // BREAKFAST, LUNCH, DINNER
-  items       Json     @default("[]")
-  total       Float    @default(0)
-  isAnonymous Boolean  @default(false)
-  comment     String?
-  status      String   @default("PENDING")  // PENDING, APPROVED, PREPARING, DELIVERING, COMPLETED, REJECTED
-  statusComment String?
-  deliveredAt DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  
-  history     HelpHistory[]
+  beneficiary   Beneficiary  @relation(fields: [beneficiaryId], references: [id], onDelete: Cascade)
+  userId        String?
+  user          User?        @relation(fields: [userId], references: [id])
+  orderId       Int? // заказ, которым оплатили помощь
+  order         Order?       @relation(fields: [orderId], references: [id])
+  mealTime      String       @default("LUNCH") // BREAKFAST | LUNCH | DINNER (в БД строка, не enum MealTime)
+  items         Json         @default("[]") // состав, копируется из заказа
+  total         Float        @default(0)
+  isAnonymous   Boolean      @default(false)
+  comment       String?
+  status        String       @default("PENDING") // PENDING, APPROVED, PREPARING, DELIVERING, COMPLETED, REJECTED
+  statusComment String? // комментарий менеджера
+  deliveredAt   DateTime?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  history HelpHistory[]
 }
 
-enum MealTime {
-  BREAKFAST  // Завтрак 08:00-11:00
-  LUNCH      // Обед 12:00-16:00
-  DINNER     // Ужин 18:00-22:00
-}
-
-enum HelpStatus {
-  PENDING    // Ожидает проверки
-  APPROVED   // Одобрено
-  PREPARING  // Готовится
-  DELIVERING // В пути
-  COMPLETED  // Доставлено
-  REJECTED   // Отклонено
-}
-
-// История помощи
+/// Запись «помощь доставлена». Создаётся при COMPLETED заказа/заявки.
 model HelpHistory {
-  id          String   @id @default(cuid())
+  id            String      @id @default(cuid())
   helpRequestId String
-  helpRequest  HelpRequest @relation(fields: [helpRequestId], references: [id], onDelete: Cascade)
+  helpRequest   HelpRequest @relation(fields: [helpRequestId], references: [id], onDelete: Cascade)
   beneficiaryId String
-  beneficiary  Beneficiary @relation(fields: [beneficiaryId], references: [id], onDelete: Cascade)
-  userId      String?
-  user        User?    @relation(fields: [userId], references: [id])
-  mealTime    String
-  amount      Float
-  items       Json     @default("[]")
-  photoUrl    String?
-  comment     String?
-  createdAt   DateTime @default(now())
+  beneficiary   Beneficiary @relation(fields: [beneficiaryId], references: [id], onDelete: Cascade)
+  userId        String? // кто оплатил
+  user          User?       @relation(fields: [userId], references: [id])
+  mealTime      String
+  amount        Float
+  items         Json        @default("[]")
+  photoUrl      String? // фото доставки, если загрузили
+  comment       String?
+  createdAt     DateTime    @default(now())
+}
+
+/// Задумано под приём пищи. В HelpRequest.mealTime сейчас обычная String, этот enum в колонке не используется.
+enum MealTime {
+  BREAKFAST // завтрак 08:00–11:00
+  LUNCH // обед 12:00–16:00
+  DINNER // ужин 18:00–22:00
+}
+
+/// Задумано под статус заявки. В HelpRequest.status сейчас обычная String, этот enum в колонке не используется.
+enum HelpStatus {
+  PENDING // ждёт проверки
+  APPROVED // одобрено
+  PREPARING // готовится
+  DELIVERING // в пути
+  COMPLETED // доставлено
+  REJECTED // отклонено
 }
 
 enum Difficulty {
-  EASY
-  MEDIUM
-  HARD
+  EASY // легко
+  MEDIUM // средне
+  HARD // сложно
 }
 
 enum DiscountType {
-  PERCENT
-  FIXED
+  PERCENT // процент от суммы
+  FIXED // фиксированные рубли
 }
 
 enum DiscountApplies {
-  ALL // на все
-  CATEGORY // на категорию
-  DISH // конретное блюдо
+  ALL // на весь заказ
+  CATEGORY // на категорию (id в appliesToIds)
+  DISH // на конкретные блюда (id в appliesToIds)
 }
 
 enum MenuType {
-  DELIVERY   // Только для доставки
-  PICKUP     // Только для ресторана (на месте)
-  BOTH       // Для доставки и ресторана
+  DELIVERY // только доставка, в зал в корзину нельзя
+  PICKUP // только ресторан
+  BOTH // и так и так
 }
 
 enum Role {
-  USER
-  MANAGER
-  ADMIN
+  USER // обычный аккаунт после регистрации
+  MANAGER // заказы, брони, charity
+  ADMIN // всё + меню, юзеры, скидки, блог
 }
 
 enum OrderType {
-  DELIVERY
-  PICKUP
+  DELIVERY // везём по адресу
+  PICKUP // заберут / едят в зале
 }
 
+/// Воронка заказа на кухне. Это не оплата. Двигает /manager/orders.
 enum OrderStatus {
-  NEW
-  CALLED
-  CONFIRMED
-  PREPARING
-  READY
-  DELIVERING
-  COMPLETED
-  CANCELLED
-  REJECTED
+  NEW // только создали
+  CALLED // позвонили гостю
+  CONFIRMED // подтвердили (кухня), не путать с PaymentStatus.CONFIRMED
+  PREPARING // готовят
+  READY // можно забирать
+  DELIVERING // курьер
+  COMPLETED // закрыт; у charity синхронизирует HelpRequest
+  CANCELLED // отменён, нужна причина
+  REJECTED // отказали, нужна причина
 }
 
+/// Деньги по заказу. Клиент через API это не меняет — только POST /api/payments/webhook.
 enum PaymentStatus {
-  PENDING    // Ожидает оплаты
-  PAID       // Оплачен (только вебхук платёжной системы)
-  CONFIRMED  // Подтвержден (только вебхук платёжной системы)
-  EXPIRED    // Просрочен (не оплачен за 30 мин)
+  PENDING // ждём перевод / вебхук
+  PAID // вебхук сказал «деньги пришли»
+  CONFIRMED // тоже только вебхук (в коде вебхук ставит PAID)
+  EXPIRED // просрочен, логики авто-проставления в коде почти нет
 }
 
 enum PaymentMethod {
-  CASH
-  CARD
+  CASH // наличные
+  CARD // карта; с сайта ONLINE мапится сюда
 }
